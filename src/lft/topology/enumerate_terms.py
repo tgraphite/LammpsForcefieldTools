@@ -11,6 +11,7 @@ from ..domain.structure import ImageShift, Structure
 from ..domain.topology import Angle, Dihedral, Improper, Pair
 from ..errors import ValidationError
 from .infer_bonds import assign_image_shifts, validate_image_shifts
+from .supercell import expand_if_needed
 
 
 def _add(a: ImageShift, b: ImageShift) -> ImageShift:
@@ -46,6 +47,7 @@ def enumerate_terms(structure: Structure) -> Structure:
 
     assign_image_shifts(structure)
     validate_image_shifts(structure)
+    expand_if_needed(structure)
     neighbors = _directed_neighbors(structure)
     angles: dict[tuple[tuple[int, ...], tuple[ImageShift, ...]], Angle] = {}
     for center in range(1, structure.natoms + 1):

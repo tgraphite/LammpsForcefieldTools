@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -28,6 +28,8 @@ class Cell:
         if self.matrix.shape != (3, 3):
             raise InputError("cell matrix must have shape (3, 3)")
         self.pbc = tuple(bool(x) for x in self.pbc)  # type: ignore[assignment]
+        if len(self.pbc)!=3 or not np.isfinite(self.matrix).all():
+            raise InputError("cell needs three periodic flags and finite vectors")
         if abs(float(np.linalg.det(self.matrix))) < 1.0e-10:
             raise InputError("cell matrix is singular")
 
@@ -42,6 +44,8 @@ class Cell:
         gamma: float = 90.0,
         pbc: tuple[bool, bool, bool] = (True, True, True),
     ) -> "Cell":
+        if not all(0 < x < 180 for x in (alpha,beta,gamma)):
+            raise InputError("cell angles must be between 0 and 180 degrees")
         if min(a, b, c) <= 0.0:
             raise InputError("cell lengths must be positive")
         al, be, ga = np.radians([alpha, beta, gamma])
@@ -57,6 +61,12 @@ class Cell:
             raise InputError("cell parameters do not describe a 3-D cell")
         v3 = np.array([cx, cy, math.sqrt(cz2)])
         return cls(np.column_stack((v1, v2, v3)), pbc)
+
+    def cutoff_angstrom(self) -> float:
+        """A conservative cutoff shorter than half each periodic face height."""
+        reciprocal = np.linalg.norm(np.linalg.inv(self.matrix), axis=1)
+        widths = [1.0 / reciprocal[i] for i, periodic in enumerate(self.pbc) if periodic]
+        return min(10.0, 0.49 * min(widths)) if widths else 10.0
 
     @property
     def volume(self) -> float:
@@ -144,8 +154,8 @@ class Atom:
     def __post_init__(self) -> None:
         self.element = self.element.capitalize()
         self.position = np.asarray(self.position, dtype=float)
-        if self.position.shape != (3,):
-            raise InputError(f"atom {self.index} position must have three coordinates")
+        if self.position.shape != (3,) or not np.isfinite(self.position).all():
+            raise InputError(f"atom {self.index} position must have three finite coordinates")
         if self.mass <= 0.0:
             self.mass = 0.0
 
@@ -242,7 +252,9 @@ class Structure:
             raise ValidationError("multiplicity must be a positive integer")
         seen: set[tuple[int, int, ImageShift]] = set()
         for bond in self.bonds:
-            if bond.i == bond.j:
+            if not math.isfinite(bond.order) or bond.order<=0:
+                raise ValidationError(f"invalid bond order {bond.order}")
+            if bond.i == bond.j and not any(bond.image_shift):
                 raise ValidationError(f"self bond on atom {bond.i}")
             key = (min(bond.i, bond.j), max(bond.i, bond.j), bond.image_shift)
             if key in seen:

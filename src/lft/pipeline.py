@@ -12,9 +12,13 @@ hidden <name>.lft/ directory holds disclosures that a reader genuinely needs.
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any
+
+import numpy as np
 
 from .audit import Audit, sha256_file
 from .backends import write_gromacs, write_lammps
@@ -38,6 +42,7 @@ from .parameterize import parameterize
 from .qc import load_hessian, run_qc
 from .runners.gmx import grompp
 from .runners.lammps import run_lammps
+from .runners.moltemplate import run_moltemplate
 from .topology import compute_winding, enumerate_terms, infer_bonds
 from .topology.infer_bonds import validate_image_shifts
 
@@ -78,6 +83,23 @@ def run_pipeline(config: PipelineConfig) -> RunResult:
             audit.add_artifact(f"input_{label}", artifact_path, kind="input_artifact")
 
     structure = load_structure(config.structure)
+    if structure.cell is not None:
+        # Both engines need restricted triclinic coordinates. Rotate the
+        # lattice and all sites together, retaining integer image shifts.
+        matrix = structure.cell.matrix
+        if np.linalg.det(matrix) < 0:
+            raise InputError("cell vectors must form a right-handed basis")
+        if np.any(np.tril(matrix,-1)) or np.any(matrix.diagonal()<0):
+            if config.hessian_file:
+                raise InputError("rotate cell and Hessian into restricted triclinic axes before loading")
+            rotation,upper=np.linalg.qr(matrix)
+            signs=np.sign(upper.diagonal())
+            rotation*=signs
+            structure.cell.matrix=signs[:,None]*upper
+            for atom in structure.atoms:
+                atom.position=atom.position@rotation
+            structure.metadata["rotation_to_restricted"]=rotation.tolist()
+            structure.add_warning("INFO_CELL_ROTATED","rotated cell and coordinates to restricted triclinic axes")
     structure.declared_net_charge = float(config.net_charge)
     structure.multiplicity = config.multiplicity
     infer_bonds(structure)
@@ -123,11 +145,23 @@ def run_pipeline(config: PipelineConfig) -> RunResult:
             audit.task("preopt", method=result.method, converged=result.converged, metadata=result.metadata)
 
     validate_image_shifts(structure)
+    original_atoms = structure.natoms
+    if structure.cell and charge_spec.file:
+        from .charges.input import apply_input_charges, read_charge_file
+        apply_input_charges(structure,read_charge_file(charge_spec.file))
+        charge_spec.file=None
     enumerate_terms(structure)
+    copies=structure.natoms//original_atoms
+    if copies>1:
+        if config.hessian_file:
+            raise InputError("a primitive Hessian cannot be reused after automatic expansion")
+        audit.task("supercell",**structure.metadata["supercell"])
     audit.task("enumerate_terms", angles=len(structure.angles), dihedrals=len(structure.dihedrals), impropers=len(structure.impropers), pairs=len(structure.pairs))
 
     workdir = output_dir / f"{structure.name}.lft" / "work"
     manual_types, manual_atom_types, manual_parameters = _load_manual(config.manual_file)
+    if copies>1:
+        manual_types={i+replica*original_atoms:name for i,name in manual_types.items() for replica in range(copies)}
     params = assign_force_field(
         structure,
         config.force_field,
@@ -178,7 +212,7 @@ def run_pipeline(config: PipelineConfig) -> RunResult:
     charge_metadata = assign_charges(
         structure,
         charge_spec.method,
-        net_charge=config.net_charge,
+        net_charge=config.net_charge*copies,
         charge_file=charge_spec.file,
         resp2_delta=config.resp2_delta,
         workdir=workdir,
@@ -199,6 +233,7 @@ def run_pipeline(config: PipelineConfig) -> RunResult:
         hessian=hessian,
         hessian_method=config.hessian_method,
         current_geometry=config.current_geometry,
+        parameter_policy=config.parameter_policy,
         missing_torsion=config.missing_torsion,
         missing_improper=config.missing_improper,
     )
@@ -214,15 +249,17 @@ def run_pipeline(config: PipelineConfig) -> RunResult:
         structure.add_warning("GROMACS_COMPATIBILITY_BOX", "non-periodic source received a finite compatibility box because modern GROMACS requires Verlet with a box")
     if config.output == "gromacs" and structure.cell is not None and structure.cell.pbc != (True, True, True):
         structure.add_warning("GROMACS_PARTIAL_PBC_COMPATIBILITY", "GROMACS writer uses a full compatibility box for a partial-PBC source; source pbc mask remains in the IR", pbc=list(structure.cell.pbc))
+    if structure.cell and structure.cell.cutoff_angstrom() < 9.999:
+        structure.add_warning("PERIODIC_CUTOFF_REDUCED", f"nonbonded cutoff reduced to {structure.cell.cutoff_angstrom():.4f} A for the periodic cell; expand the cell for longer-range interactions")
     winding_rank = compute_winding(structure)["rank"]
     if config.output == "lammps" and winding_rank:
         structure.add_warning("LAMMPS_PERIODIC_LIFT_SIDECAR", "periodic graph winding cannot be represented by one globally consistent atom-image assignment; image_map is authoritative for bonded lifts", winding_rank=winding_rank)
     for warning in structure.warnings + params.warnings:
         audit.add_warning(warning)
 
-    _check_overwrite(config, output_dir)
+    _check_overwrite(config, output_dir, structure.name)
     disclose_dir = output_dir / f"{structure.name}.lft"
-    emit_image_map = bool(winding_rank) or config.debug
+    emit_image_map = bool(winding_rank) or copies>1 or config.debug
     image_dir = disclose_dir if emit_image_map else None
     if config.output == "gromacs":
         artifacts = write_gromacs(structure, params, output_dir, disclose_dir=image_dir, emit_image_map=emit_image_map)
@@ -370,7 +407,7 @@ def _notes_text(structure: Structure, params: ParameterSet, audit: Audit) -> str
         f"structure: {structure.name}",
         f"force field: {params.force_field}",
         "",
-        "parameter audit (GAFF matched / total):",
+        "parameter audit (non-estimated / total):",
     ]
     audit_data = params.metadata.get("parameter_audit", {})
     for kind in ("bonds", "angles", "dihedrals", "impropers"):
@@ -416,10 +453,7 @@ def _debug_text(structure: Structure, params: ParameterSet, audit: Audit, config
     return "\n".join(lines)
 
 
-def _check_overwrite(config: PipelineConfig, output_dir: Path) -> None:
-    if config.force:
-        return
-    stem = Path(config.structure).stem
+def _check_overwrite(config: PipelineConfig, output_dir: Path, stem:str) -> None:
     if config.output == "gromacs":
         candidates = [output_dir / f"{stem}{suffix}" for suffix in (".itp", ".top", ".gro", ".mdp")]
     else:
@@ -428,6 +462,12 @@ def _check_overwrite(config: PipelineConfig, output_dir: Path) -> None:
             candidates.extend([output_dir / f"{stem}{suffix}" for suffix in (".data", ".in")])
         if config.emit_lt:
             candidates.extend([output_dir / f"{stem}.lt", output_dir / "system.lt"])
+    if len(set(candidates)) != len(candidates):
+        raise InputError("output names collide; rename the input or choose --lammpsdata")
+    if any(path.resolve() == Path(config.structure).resolve() for path in candidates):
+        raise InputError("output would overwrite the input structure", hint="use --outdir")
+    if config.force:
+        return
     existing = [path.name for path in candidates if path.exists()]
     if existing:
         raise InputError(f"output already exists: {', '.join(existing)}", hint="pass --force to overwrite, or use --outdir")
@@ -456,10 +496,15 @@ def _run_engine_smoke(
             smoke_dir = output_dir
             input_name = artifacts["input"].name
         else:
-            smoke_dir = output_dir / f"{structure.name}.lft" / "work" / "smoke"
-            smoke_dir.mkdir(parents=True, exist_ok=True)
-            write_lammps(structure, params, smoke_dir, emit_lt=False, emit_data=True, emit_image_map=False)
-            input_name = f"{structure.name}.in"
+            work=output_dir / f"{structure.name}.lft" / "work"
+            work.mkdir(parents=True,exist_ok=True)
+            smoke_dir=Path(mkdtemp(prefix="smoke-",dir=work))
+            for key in ("lt","system_lt"):
+                shutil.copy2(artifacts[key],smoke_dir)
+            expansion=run_moltemplate(lt_file=smoke_dir/"system.lt",workdir=smoke_dir)
+            audit.task("moltemplate",command=expansion.command,returncode=expansion.returncode)
+            input_name="check.in"
+            (smoke_dir/input_name).write_text("include system.in.init\nread_data system.data\ninclude system.in.settings\nrun 0\n")
         result = run_lammps(workdir=smoke_dir, input_file=input_name, project_root=project_root)
         stdout = output_dir / "lammps.stdout"
         stderr = output_dir / "lammps.stderr"

@@ -53,7 +53,7 @@ REF_BOND_TYPES = [7, 8, 1, 8, 1, 7, 1, 8, 1, 7, 1, 1, 2, 1, 1, 1, 1, 1]
 
 @pytest.fixture(scope="module")
 def methyl_benzoate() -> "object":
-    return load_structure("references/sobtop/examples/Methyl_benzoate/Methyl_benzoate.mol2")
+    return load_structure("tests/fixtures/Methyl_benzoate.mol2")
 
 
 def test_am1bcc_bcc_types_match_reference(methyl_benzoate) -> None:

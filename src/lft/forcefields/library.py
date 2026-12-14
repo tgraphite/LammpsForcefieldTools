@@ -230,8 +230,9 @@ class ParameterLibrary:
         for type_name, atom_type in params.atom_types.items():
             entry = self.lj.get(type_name)
             if entry is not None:
-                atom_type.sigma = sigma_from_rmin(entry[0])
-                atom_type.epsilon = entry[1]
+                override = params.metadata.get("manual_atom_types", {}).get(type_name, {})
+                atom_type.sigma = override.get("sigma", sigma_from_rmin(entry[0]))
+                atom_type.epsilon = override.get("epsilon", entry[1])
                 if "gaff_lj" not in atom_type.source:
                     atom_type.source = f"{atom_type.source}+gaff_lj"
                 used["lj"] += 1
@@ -244,6 +245,9 @@ class ParameterLibrary:
 
         new_bonds: list[BondParameter] = []
         for bond, old in zip(structure.bonds, params.bond_parameters):
+            if old.source=="manual":
+                new_bonds.append(old)
+                continue
             entry = self.lookup_bond(atom_type(bond.i), atom_type(bond.j))
             if entry is None:
                 new_bonds.append(old)
@@ -254,6 +258,9 @@ class ParameterLibrary:
 
         new_angles: list[AngleParameter] = []
         for term, old in zip(structure.angles, params.angle_parameters):
+            if old.source=="manual":
+                new_angles.append(old)
+                continue
             entry = self.lookup_angle(*(atom_type(index) for index in term.atoms))  # type: ignore[arg-type]
             if entry is None:
                 new_angles.append(old)
@@ -264,6 +271,9 @@ class ParameterLibrary:
 
         new_dihedrals: list[DihedralParameter] = []
         for term, old in zip(structure.dihedrals, params.dihedral_parameters):
+            if old.source=="manual":
+                new_dihedrals.append(old)
+                continue
             types = tuple(atom_type(index) for index in term.atoms)
             terms = self.lookup_dihedral(types)  # type: ignore[arg-type]
             if terms is None:
@@ -278,6 +288,9 @@ class ParameterLibrary:
 
         new_impropers: list[ImproperParameter] = []
         for term, old in zip(structure.impropers, params.improper_parameters):
+            if old.source=="manual":
+                new_impropers.append(old)
+                continue
             types = tuple(atom_type(index) for index in term.atoms)
             entry = self.lookup_improper(types)  # type: ignore[arg-type]
             if entry is None:

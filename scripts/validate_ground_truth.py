@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import json
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -15,6 +16,12 @@ from lft.validation.ground_truth import validate_manifest
 
 def main() -> int:
     manifests = sorted((ROOT / "tests" / "ground_truth").glob("*/manifest.y*ml"))
+    for folder in ("gaff","validation"):
+        reference=ROOT/"tests"/"fixtures"/folder/"reference.json"
+        cases=json.loads(reference.read_text())["cases"]
+        if not cases:
+            raise ValueError(f"empty fixture set: {reference}")
+        print(f"{folder}: {len(cases)} frozen cases")
     for manifest in manifests:
         result = validate_manifest(manifest, root=ROOT)
         actual = result["actual"]

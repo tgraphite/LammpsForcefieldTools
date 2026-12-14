@@ -37,7 +37,7 @@ def read_charge_file(path: str | Path) -> list[float]:
     try:
         if len(lines[0].split()) == 1 and int(lines[0]) == int(lines[0]):
             expected = int(lines[0])
-            if expected == len(lines) - 1:
+            if expected > 0 and expected == len(lines) - 1:
                 start = 1
     except ValueError:
         pass
@@ -57,6 +57,8 @@ def apply_input_charges(structure: Structure, values: list[float] | None = None)
         for atom, charge in zip(structure.atoms, values):
             atom.charge = float(charge)
             atom.charge_source = "input"
+    elif any(a.charge_source=="input" for a in structure.atoms) and any(a.charge_source!="input" for a in structure.atoms):
+        raise ChargeError("partial input charges: supply one charge per atom")
     elif not any(atom.charge_source == "input" or abs(atom.charge) > 0.0 for atom in structure.atoms):
         raise ChargeError("input charge mode requires charges in the structure or --charge <file>")
     else:

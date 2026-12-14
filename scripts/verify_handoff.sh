@@ -9,13 +9,14 @@ if [ ! -x "$PY" ]; then
     exit 1
 fi
 
+cd "$ROOT"
 mkdir -p "$ROOT/_scratch"
 
 echo "[verify] pytest"
 "$PY" -m pytest -q "$ROOT/tests"
 
-echo "[verify] periodic ground truth"
-"$PY" "$ROOT/scripts/validate_periodic_ground_truth.py"
+echo "[verify] periodic topology and parameters"
+"$PY" -m pytest -q "$ROOT/tests/test_bulk_compatibility.py"
 
 echo "[verify] manifest ground truth"
 "$PY" "$ROOT/scripts/validate_ground_truth.py"

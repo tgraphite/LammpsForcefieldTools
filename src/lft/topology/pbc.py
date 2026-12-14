@@ -15,20 +15,19 @@ def compute_winding(structure: Structure) -> dict[str, Any]:
 
     images: dict[int, ImageShift] = {}
     residuals: list[ImageShift] = []
-    neighbors: dict[int, list[tuple[int, ImageShift]]] = {i: [] for i in range(1, structure.natoms + 1)}
-    for bond in structure.bonds:
-        neighbors[bond.i].append((bond.j, bond.image_shift))
-        neighbors[bond.j].append((bond.i, tuple(-x for x in bond.image_shift)))
+    neighbors: dict[int, list[tuple[int, ImageShift, int]]] = {i: [] for i in range(1, structure.natoms + 1)}
+    for edge_id, bond in enumerate(structure.bonds):
+        neighbors[bond.i].append((bond.j, bond.image_shift, edge_id))
+        neighbors[bond.j].append((bond.i, tuple(-x for x in bond.image_shift), edge_id))
     for root in range(1, structure.natoms + 1):
         if root in images:
             continue
         images[root] = (0, 0, 0)
         queue: deque[int] = deque([root])
-        tree_edges: set[tuple[int, int]] = set()
+        tree_edges: set[int] = set()
         while queue:
             current = queue.popleft()
-            for neighbor, shift in neighbors[current]:
-                edge = (min(current, neighbor), max(current, neighbor))
+            for neighbor, shift, edge in neighbors[current]:
                 if neighbor not in images:
                     images[neighbor] = _add(images[current], shift)
                     tree_edges.add(edge)

@@ -9,17 +9,14 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from lft.backends.gromacs import write_gromacs
-from lft.backends.moltemplate import dihedral_terms, write_lammps
+from lft.backends.moltemplate import write_lammps
 from lft.charges.dispatcher import CHARGE_METHODS
-from lft.config import PipelineConfig
-from lft.domain.structure import Atom, Structure
 from lft.errors import ParameterError
 from lft.forcefields.gaff_typer import assign_gaff_types
 from lft.forcefields.matching import assign_force_field
@@ -73,7 +70,7 @@ def test_every_term_has_a_parameter(name: str) -> None:
 @pytest.mark.parametrize("name", CASES)
 def test_only_documented_generic_angles(name: str) -> None:
     _, params = _prepared(name)
-    generic = [value for value in params.angle_parameters if value.source.startswith("classic:")]
+    generic = [value for value in params.angle_parameters if value.source == "uff:harmonic_angle"]
     expected = {"caffeine": 2, "formaldehyde": 1}.get(name, 0)
     assert len(generic) == expected
     if expected:
@@ -88,13 +85,12 @@ def test_no_generic_bonds_or_dihedrals(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", CASES)
-def test_unmatched_impropers_are_omitted(name: str) -> None:
+def test_unmatched_impropers_are_completed(name: str) -> None:
     structure, params = _prepared(name)
     assert len(params.improper_parameters) == len(structure.impropers)
     assert not [value for value in params.improper_parameters if value.source.startswith(("classic:", "uff:"))]
     omitted = params.metadata["omitted_terms"]["impropers"]
-    if omitted:
-        assert any(warning["code"] == "PARAMETER_IMPROPER_OMITTED" for warning in params.warnings)
+    assert not omitted
 
 
 def test_library_values_are_exact() -> None:
@@ -263,7 +259,7 @@ def _unmatched_structure():
 def test_missing_torsion_policy() -> None:
     structure, params = _unmatched_structure()
     with pytest.raises(ParameterError):
-        parameterize(structure, params, mode="classic")
+        parameterize(structure, params, mode="classic",missing_torsion="error")
 
     structure, params = _unmatched_structure()
     result = parameterize(structure, params, mode="classic", missing_torsion="allow")

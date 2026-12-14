@@ -1,9 +1,9 @@
 # 模块现状
 
-**项目**：LammpsForcefieldTools  
-**发行包**：`lammps-forcefield-tools`  
-**版本**：`1.1.0`  
-**状态日期**：2026-11-15  
+**项目**：LammpsForcefieldTools
+**发行包**：`lammps-forcefield-tools`
+**版本**：`1.3.0`
+**状态日期**：2026-12-14
 **命令行入口**：`lft`
 
 本文是开发侧的唯一模块状态来源，记录每个模块的职责、成熟度和已知边界。用户安装、参数与用法见 [使用手册](MANUAL.md)；版本变更见 [更新日志](CHANGELOG.md)。
@@ -21,7 +21,7 @@
 | 量化后端 | 稳定 | 纯 pySCF；单点、PCM、Hessian、ESP；geometric 几何优化 |
 | 几何预优化 | 稳定 | UFF（默认）、MMFF94、DFT；短程 SD + CG |
 | 键合参数 | 稳定 | 内置 GAFF 1.81 库（键/角/多项二面角/improper/LJ）；缺参策略显式 |
-| 非键参数 | 稳定 | GAFF/UFF LJ 表 + 离子参数；UFF 键合仍为规则占位 |
+| 非键参数 | 稳定 | GAFF/UFF LJ 表 + 离子参数；UFF 局部规则估参 |
 | LAMMPS 输出 | 稳定 | 默认 moltemplate `.lt`/`system.lt`；`--lammpsdata` 写 `.data` + `.in`（周期 PPPM） |
 | GROMACS 输出 | 稳定 | `.itp/.top/.gro/.mdp` |
 | 周期体系 | 稳定（有限制） | 镜像感知 IR、winding 披露；必须显式电荷 |
@@ -183,40 +183,24 @@
 
 ---
 
-## 4. 验证矩阵
+## 4. 1.3.0 验证矩阵
 
-以下为 1.1.0 发布前的实测结果。测试环境：Python 3.11、Linux x86_64、pySCF 2.14、NumPy 1.26。
+新增 `src/lft/forcefields/uff_rules.py` 读取 UFF 表并估算键合项，`src/lft/topology/supercell.py` 处理周期路径冲突，`src/lft/backends/images.py` 流式写出镜像映射。
 
-| 检查 | 命令 | 最近结果（2026-11-15） |
-|---|---|---|
-| 单元/回归测试 | `python -m pytest -q` | **501 passed** |
-| 1:1 小分子验证 | `pytest -q tests/test_validation_suite.py` | **124 passed**（22 分子，类型/参数/writer 对照） |
-| 文档/CLI 一致性 | `pytest -q tests/test_docs_consistency.py` | 通过 |
-| 命令行帮助 | `lft --help` / `lft -V` | `lft 1.1.0`，帮助正常渲染 |
-| 包元数据 | `twine check dist/*` | wheel 与 sdist 均 **PASSED** |
-| Wheel 安装 | 独立 venv 安装 `*.whl` | 安装成功，`pip check` 无冲突，入口 `lft` 可用 |
-| Sdist 安装 | 独立 venv 从 `*.tar.gz` 构建安装 | 构建安装成功，`lft --version` 正常 |
-| 端到端 LAMMPS | wheel 安装后 `lft -f examples/water.mol2` | 生成 `.data`+`.in`；LAMMPS 2 Aug 2023 运行退出码 0 |
-| 端到端 GROMACS | wheel 安装后 `lft -f examples/water.mol2 -o gromacs` | 生成 4 个文件；`gmx grompp` 生成 `.tpr`，退出码 0 |
-| 确定性 | `tests/test_idempotency.py` | 通过（含重复运行 SHA-256 一致） |
-| GAFF 端到端差分 | `scripts/validate_gaff_typer_vs_oracle.py` | 129/129（历史保留） |
-| GAFF C 语义探针 | `scripts/validate_gaff_source_semantics.py` | 3577/3577（历史保留） |
-| 电荷 vs Multiwfn | `scripts/validate_charges_vs_multiwfn.py` | 密度电荷 ~5e-9 e；RESP ~2e-5–4e-5 e（历史保留） |
-| GT-44 跨引擎单帧 | `scripts/gt44_runner.py` | 10/10 ready（历史保留） |
-| 全量交接验收 | `scripts/verify_handoff.sh` | 依赖 `references/` 与 `thirdparty/`，发布包不含 |
-
-> 上表“历史保留”表示使用仓库内参考数据复跑过的结果；PyPI 用户环境不包含这些参考数据与外部引擎。
-
----
+- `python -m pytest -q` 使用已跟踪的分子和晶体输入。缺少本机 AmberTools 时只跳过实时 oracle，对应的冻结类型仍会测试。
+- `tests/test_bulk_compatibility.py` 验证金刚石、SiO₂、FeCl₂ 的跨边计数、元素、参数策略和原胞扩展。
+- `scripts/gt44_runner.py` 对比五个替代体系的单帧能量。测试使用相同直接截断并对齐混合精度坐标。生产默认的长程静电不在此对照内。
+- `scripts/gt44_sobtop_compare.py` 核对苯甲酸甲酯 ITP，包含多项扭转、improper 和 LJ。以上外部对照需要本地开发资产。
+- `scripts/verify_handoff.sh` 运行完整工作区交接测试。跨引擎一致性无法证明力场适合指定材料的热力学或动力学研究。
 
 ## 5. 已知边界
 
 1. **键合参数**：内置 GAFF 1.81 库覆盖键/角/二面角；极少数角（如 `h4-c-h4`）仍用几何通用值并写 `PARAMETER_GENERIC_GUESS`。多项二面角完整保留。
-2. **UFF**：键合项仍是规则占位值，只作为 GAFF 不支持元素的后备；缺参二面角按 UFF 策略省略并告警。
+2. **UFF**：使用 UFF 数据和局部几何估算，谐角和弱扭转属于近似。
 3. **AM1-BCC**：默认先做 UFF 预优化（`--preopt`），再做 AM1 单点；与 AmberTools `sqm` 为化学级一致（~1e-2 e）。
 4. **RESP**：与 Multiwfn 参考逐原子一致到 ~2e-5–4e-5 e；MK 为单阶段无约束拟合。
 5. **周期电荷**：只接受显式电荷，不做气相 ESP 拟合；winding 图必须读取 `image_map.json`。
-6. **LAMMPS 输出**：固定 `real` 单位、`special_bonds lj 0 0 0.5 / coul 0 0 0.8333333333`；周期体系用 `lj/cut/coul/long 10.0` + `kspace_style pppm 1.0e-4`（在 `read_data` 之后），非周期用 10 Å 直接截断。
+6. **LAMMPS 输出**：固定 `real` 单位、`special_bonds lj 0 0 0.5 / coul 0 0 0.8333333333`；全周期中性且含非零部分电荷时用 `lj/cut/coul/long 10.0` + `kspace_style pppm 1.0e-4`（在 `read_data` 之后），非周期用 10 Å 直接截断。
 7. **GROMACS 输出**：非周期输入补兼容盒；部分 PBC 掩码写成全周期盒并披露。
 8. **外部引擎**：`--engine-smoke`、moltemplate、Packmol 需要用户环境提供可执行文件；缺失时报结构化错误。
 9. **参考数据**：`references/`、`thirdparty/`、`research/`、`_scratch/`、`_archive/` 仅保留在开发工作区，不进入 GitHub 主树或发行包。
@@ -245,8 +229,22 @@
 
 | 优先级 | 事项 |
 |---|---|
-| 高 | 补齐 UFF 键合规则，减少 UFF 占位 |
+| 高 | 增加配位场景和独立的 UFF 曲线对照 |
 | 高 | 为周期/晶体体系建立 1:1 数值参考后再纳入测试 |
 | 中 | 固定 lint/类型检查版本与规则集 |
 | 中 | 增加非周期大分子与金属配合物样例 |
 | 低 | 发布流程自动化（GitHub Actions → PyPI trusted publishing） |
+
+## 1.3 教学案例验证
+
+2026-12-14 在本机教学案例目录验证以下输入。零电荷文件用于检查拓扑和引擎输入，原教学模型的电荷和力场需另行提供。
+
+| 输入 | 测试 | 结果与边界 |
+|---|---|---|
+| 11_pure_water/build/WAT.pdb | 自动分型、电荷、LAMMPS run 0 | 3 原子、2 键通过。使用 GAFF，未复现教学水模型 |
+| 21_ethanol_water/build/ETH.pdb | 自动分型、电荷、LAMMPS run 0 | 9 原子、8 键通过，未构建混合液 |
+| 31_linear_polymer/simple/PLY.pdb | 零电荷、UFF、LAMMPS run 0 | 1302 原子，474 个近线性扭转省略 |
+| 32_molecular_crystal/build/COF.pdb | 零电荷、UFF、LAMMPS 和 GROMACS 单帧 | 744 原子沿 z 扩为 1488，1608 键几何核对最大差 5e-14 Å。LAMMPS 提示图像标记和跨半盒范围，截断自动缩至 4.26888 Å |
+| 33_crosspolymer/build_by_template/step1_build/system.pdb | 静态输入检查 | PDB 无 CONECT，无法保留 VRBPP 的跨片段反应图。需要从原始 LT/data 导入连接后才能做有效验证 |
+
+这些结果不验证平衡性质、生产轨迹或估计参数的材料适用性。

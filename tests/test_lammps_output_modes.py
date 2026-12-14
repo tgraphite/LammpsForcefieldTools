@@ -45,7 +45,7 @@ def test_periodic_uses_pppm_after_read_data(tmp_path) -> None:
     structure = _water_box()
     write_lammps(structure, _params(structure), tmp_path, emit_lt=False, emit_data=True, emit_image_map=False)
     text = (tmp_path / "waterbox.in").read_text()
-    assert "pair_style lj/cut/coul/long 10.0" in text
+    assert "pair_style lj/cut/coul/long 9.800000" in text
     assert "kspace_style pppm 1.0e-4" in text
     assert text.index("read_data") < text.index("kspace_style")
 
@@ -62,7 +62,7 @@ def test_charged_periodic_falls_back_to_cutoff(tmp_path) -> None:
     structure.atoms[0].charge = -1.834  # net -1
     write_lammps(structure, _params(structure), tmp_path, emit_lt=False, emit_data=True, emit_image_map=False)
     text = (tmp_path / "waterbox.in").read_text()
-    assert "pair_style lj/cut/coul/cut 10.0" in text
+    assert "pair_style lj/cut/coul/cut 9.800000" in text
     assert "kspace_style" not in text
     assert any(warning["code"] == "PERIODIC_CHARGED_CUTOFF" for warning in structure.warnings)
 

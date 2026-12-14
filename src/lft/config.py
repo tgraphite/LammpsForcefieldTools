@@ -46,8 +46,9 @@ class PipelineConfig:
     dft_opt_max_atoms: int = MAX_DFT_GEOMETRY_ATOMS
     dft_opt_max_steps: int = 15
     current_geometry: bool = False
-    missing_torsion: str = "error"
-    missing_improper: str = "omit"
+    parameter_policy: str = "complete"
+    missing_torsion: str | None = None
+    missing_improper: str | None = None
     debug: bool = False
     force: bool = False
 
@@ -63,9 +64,11 @@ class PipelineConfig:
             raise InputError(f"unsupported QC backend {self.qc_backend!r}")
         if self.preopt not in {"auto", "none", "uff", "mmff94", "dft"}:
             raise InputError(f"unsupported pre-optimisation engine {self.preopt!r}")
-        if self.missing_torsion not in {"error", "allow"}:
+        if self.parameter_policy not in {"complete","strict","permissive"}:
+            raise InputError(f"invalid parameter policy {self.parameter_policy!r}")
+        if self.missing_torsion not in {None,"error", "allow"}:
             raise InputError(f"missing_torsion must be 'error' or 'allow', got {self.missing_torsion!r}")
-        if self.missing_improper not in {"omit", "amber", "k10"}:
+        if self.missing_improper not in {None,"omit", "amber", "k10"}:
             raise InputError(f"missing_improper must be omit/amber/k10, got {self.missing_improper!r}")
         if self.preopt_max_atoms < 0 or self.dft_opt_max_atoms < 1:
             raise InputError("pre-optimisation atom limits must be positive")
@@ -116,6 +119,7 @@ class PipelineConfig:
             "dft_opt_max_atoms": self.dft_opt_max_atoms,
             "dft_opt_max_steps": self.dft_opt_max_steps,
             "current_geometry": self.current_geometry,
+            "parameter_policy": self.parameter_policy,
             "missing_torsion": self.missing_torsion,
             "missing_improper": self.missing_improper,
             "debug": self.debug,

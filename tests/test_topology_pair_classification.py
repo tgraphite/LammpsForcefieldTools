@@ -10,7 +10,6 @@ from lft.domain.topology import Bond
 from lft.io.loaders import load_structure
 from lft.topology import compute_winding, enumerate_terms, infer_bonds
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -41,7 +40,7 @@ def test_square_ring_pairs_exclude_shorter_path_relationships() -> None:
 
 
 def test_periodic_reference_pairs_are_unique_true_one_four() -> None:
-    structure = load_structure(ROOT / "references/sobtop/examples/SiO2_3x3x3/SiO2_3x3x3.pdb")
+    structure = load_structure(ROOT / "tests/fixtures/crystals/SiO2_3x3x3.pdb")
     infer_bonds(structure)
     enumerate_terms(structure)
 
@@ -65,9 +64,9 @@ def _lifted_bond_vectors(structure: Structure) -> list[tuple[int, int, tuple[flo
 @pytest.mark.parametrize(
     "relative_path",
     [
-        "references/sobtop/examples/diamond_3x3x3/diamond_3x3x3.pdb",
-        "references/sobtop/examples/SiO2_3x3x3/SiO2_3x3x3.pdb",
-        "references/sobtop/examples/FeCl2/exact/opted_5x5x1.pdb",
+        "tests/fixtures/crystals/diamond_3x3x3.pdb",
+        "tests/fixtures/crystals/SiO2_3x3x3.pdb",
+        "tests/fixtures/crystals/opted_5x5x1.pdb",
     ],
 )
 def test_cell_face_wrapping_preserves_lifted_topology(relative_path: str) -> None:

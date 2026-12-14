@@ -13,8 +13,8 @@ from ..domain.units import (
     bond_kcal_to_gromacs,
     kcal_to_kj,
 )
-from ..io.serializers import dump_json
 from ..topology.pbc import compute_winding
+from .images import write_image_map
 
 
 def write_gromacs(
@@ -52,7 +52,7 @@ def write_gromacs(
         image_dir = Path(disclose_dir) if disclose_dir is not None else output_dir
         image_dir.mkdir(parents=True, exist_ok=True)
         image_map = image_dir / "image_map.json"
-        dump_json(_image_map(structure), image_map)
+        write_image_map(structure,image_map,"gromacs")
         artifacts["image_map"] = image_map
     return artifacts
 
@@ -90,7 +90,7 @@ def _itp_text(structure: Structure, params: ParameterSet) -> str:
         lines.extend(["", "[ dihedrals ]", "; impropers: i j k l funct phase(deg) k(kJ/mol/rad^2)"])
         for term, improper_parameter in zip(structure.impropers, params.improper_parameters):
             coefficient = kcal_to_kj(improper_parameter.k)
-            lines.append(f"{term.atoms[0]:5d} {term.atoms[1]:5d} {term.atoms[2]:5d} {term.atoms[3]:5d} 4 {improper_parameter.phase: .6f} {coefficient: .8f} {improper_parameter.periodicity:d} ; source={improper_parameter.source} images={_images(term.atom_images)}")
+            lines.append(f"{term.atoms[0]:5d} {term.atoms[2]:5d} {term.atoms[1]:5d} {term.atoms[3]:5d} 4 {improper_parameter.phase: .6f} {coefficient: .8f} {improper_parameter.periodicity:d} ; source={improper_parameter.source} images={_images(tuple(term.atom_images[i] for i in (0,2,1,3)))}")
     if structure.pairs:
         lines.extend(["", "[ pairs ]", "; 1-4 pairs: i j funct (fudgeLJ/fudgeQQ applied via [ defaults ])"])
         for term in structure.pairs:
@@ -150,17 +150,13 @@ def _mdp_text(structure: Structure) -> str:
     if structure.cell is None:
         cutoff_nm = 1.0
     else:
-        periodic_lengths = [
-            float((structure.cell.matrix[:, index] ** 2).sum() ** 0.5) / 10.0
-            for index, periodic in enumerate(structure.cell.pbc)
-            if periodic
-        ]
-        cutoff_nm = min(1.0, 0.49 * min(periodic_lengths)) if periodic_lengths else 1.0
+        cutoff_nm = structure.cell.cutoff_angstrom() / 10.0
     return "\n".join([
         "integrator = md",
         "nsteps = 0",
         "dt = 0.001",
         f"pbc = {pbc}",
+        "periodic-molecules = yes" if structure.cell and compute_winding(structure)["rank"] else "periodic-molecules = no",
         "constraints = none",
         f"cutoff-scheme = {cutoff_scheme}",
         "coulombtype = Cut-off",
@@ -177,28 +173,6 @@ def _mdp_text(structure: Structure) -> str:
         "continuation = yes",
         "",
     ])
-
-
-def _image_map(structure: Structure) -> dict[str, Any]:
-    def term_payload(term: Any) -> dict[str, Any]:
-        positions = []
-        for atom_index, image in zip(term.atoms, term.atom_images):
-            position = structure.atom(atom_index).position.copy()
-            if structure.cell is not None:
-                position = position + structure.cell.image_vector(image)
-            positions.append([float(value) for value in position])
-        return {"atoms": list(term.atoms), "atom_images": [list(image) for image in term.atom_images], "local_positions_angstrom": positions}
-
-    return {
-        "schema": "lft.image_map.v1",
-        "cell": structure.cell.to_dict() if structure.cell else None,
-        "bonds": [{"atoms": [bond.i, bond.j], "image_shift": list(bond.image_shift), "order": bond.order} for bond in structure.bonds],
-        "angles": [term_payload(term) for term in structure.angles],
-        "dihedrals": [term_payload(term) for term in structure.dihedrals],
-        "impropers": [term_payload(term) for term in structure.impropers],
-        "pairs": [term_payload(term) for term in structure.pairs],
-        "winding": compute_winding(structure),
-    }
 
 
 def _shift(shift: tuple[int, int, int]) -> str:

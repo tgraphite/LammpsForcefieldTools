@@ -28,6 +28,9 @@ _VISIBLE_FF = ("gaff", "gaff+uff", "uff", "manual")
 _IMPORTANT_WARNINGS = {
     "CHARGE_AUTO_LARGE_MOLECULE",
     "FF_UFF_FALLBACK",
+    "PARAMETER_GENERIC_GUESS",
+    "PERIODIC_SUPERCELL",
+    "PERIODIC_CUTOFF_REDUCED",
     "CHARGE_CM5_CHARGED_FALLBACK",
     "LAMMPS_PERIODIC_LIFT_SIDECAR",
     "PREOPT_NOT_CONVERGED",
@@ -64,8 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lammpsdata", action="store_true", help="write <name>.data + <name>.in instead of moltemplate files")
     parser.add_argument("--preopt", choices=("auto", "none", "uff", "mmff94", "dft"), default="auto", help="geometry pre-optimisation engine (default: auto, UFF for computed charges)")
     parser.add_argument("--current-geometry", action="store_true", help="pin bond/angle equilibrium values to the input geometry (conformer-specific; an INFO message is emitted)")
+    parser.add_argument("--parameter-policy", choices=("complete","strict","permissive"),default="complete",
+        help="estimate missing terms (complete, default), reject estimates (strict), or omit unmatched torsions and impropers (permissive)")
     parser.add_argument("--allow-missing-torsions", action="store_true", help="omit dihedrals that have no GAFF parameter instead of failing")
-    parser.add_argument("--generic-improper", choices=("omit", "amber", "k10"), default="omit", help="fallback for impropers without GAFF parameters (default: omit)")
+    parser.add_argument("--generic-improper", choices=("omit", "amber", "k10"), default=None, help="override unmatched improper handling (complete: amber, permissive: omit)")
     parser.add_argument("--force", action="store_true", help="overwrite existing output files")
     parser.add_argument("--debug", action="store_true", help="write a plain-text diagnostic bundle into <name>.lft/")
     parser.add_argument("--check-update", action="store_true", help="check PyPI and configured mirrors for a newer release and exit")
@@ -80,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     advanced.add_argument("--hessian-method", choices=("seminario", "mseminario", "m2seminario", "drih"), default="seminario", help=argparse.SUPPRESS)
     advanced.add_argument("--manual-file", type=Path, default=None, help=argparse.SUPPRESS)
     advanced.add_argument("--no-qc", action="store_true", help=argparse.SUPPRESS)
-    advanced.add_argument("--engine-smoke", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--engine-smoke", action="store_true", help="check output with LAMMPS (expand LT first) or gmx grompp")
     advanced.add_argument("--moltemplate", dest="emit_lt", action="store_true", default=None, help=argparse.SUPPRESS)
     advanced.add_argument("--no-lt", dest="no_lt", action="store_true", help=argparse.SUPPRESS)
     advanced.add_argument("--preopt-max-atoms", type=int, default=2000, help=argparse.SUPPRESS)
@@ -99,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
         return force_check(settings)
     if not args.structure:
         parser.error("-f/--structure is required unless --check-update is used")
+    if args.parameter_policy=="strict" and (args.generic_improper or args.allow_missing_torsions):
+        parser.error("--parameter-policy strict conflicts with --allow-missing-torsions and --generic-improper")
     apply_environment(settings)
     if not args.no_update_check:
         from .update import maybe_notify
@@ -142,7 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             dft_opt_max_atoms=args.dft_opt_max_atoms,
             dft_opt_max_steps=args.dft_opt_max_steps,
             current_geometry=args.current_geometry,
-            missing_torsion="allow" if args.allow_missing_torsions else "error",
+            parameter_policy=args.parameter_policy,
+            missing_torsion="allow" if args.allow_missing_torsions else None,
             missing_improper=args.generic_improper,
             debug=args.debug,
             force=args.force,

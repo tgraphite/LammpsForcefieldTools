@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
@@ -26,6 +26,15 @@ def _element(value: str, fallback: str = "C") -> str:
     if resolved and resolved[0].upper() in ELEMENT_MASS:
         return resolved[0].upper()
     return fallback or "C"
+
+
+_AMINO_ACIDS = frozenset("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL HID HIE HIP CYX".split())
+
+def _residue_element(name: str, residue: str) -> str:
+    token = re.sub(r"^[0-9]+", "", name)
+    if residue.upper() in _AMINO_ACIDS and token:
+        return token[0].upper()
+    return _element(name)
 
 
 def _is_float(token: str) -> bool:
@@ -162,10 +171,7 @@ def load_mol2(path: str | Path) -> Structure:
         input_type = fields[5]
         charge = 0.0
         if len(fields) >= 9:
-            try:
-                charge = float(fields[8])
-            except ValueError:
-                pass
+            charge = float(fields[8])
         residue_id = int(fields[6]) if len(fields) >= 7 and fields[6].lstrip("+-").isdigit() else 1
         residue_name = fields[7] if len(fields) >= 8 else "MOL"
         atoms.append(_atom(index, _mol2_element(input_type, name), name, position, residue_id=residue_id, residue_name=residue_name, charge=charge, charge_source="input" if len(fields) >= 9 else None, input_type=input_type))
@@ -222,12 +228,12 @@ def load_pdb_or_pqr(path: str | Path) -> Structure:
                     chain = ""
                     residue_id = int(fields[4])
                     x, y, z, charge = map(float, fields[5:9])
-                    element = fields[9] if len(fields) >= 10 and fields[9].isalpha() else name
+                    element = fields[9] if len(fields) >= 10 and fields[9].isalpha() else _residue_element(name, residue_name)
                 else:
                     chain = fields[4] if len(fields) > 4 else ""
                     residue_id = int(fields[5]) if fields[5].lstrip("+-").isdigit() else 1
                     x, y, z, charge = map(float, fields[6:10])
-                    element = fields[10] if len(fields) >= 11 else name
+                    element = fields[10] if len(fields) >= 11 else _residue_element(name, residue_name)
             else:
                 # Parse PDB records by whitespace rather than fixed columns so
                 # that non-standard alignment (shifted element columns, missing
@@ -287,13 +293,13 @@ def load_gro(path: str | Path) -> Structure:
             residue_id = int(line[0:5])
             residue_name = line[5:10].strip() or "MOL"
             name = line[10:15].strip() or f"A{offset+1}"
-            index = int(line[15:20])
+            _ = int(line[15:20])
             x, y, z = (float(line[start:end]) * 10.0 for start, end in ((20, 28), (28, 36), (36, 44)))
             velocity_present = len(line) >= 68
         except (ValueError, IndexError):
             raise InputError(f"invalid GRO atom record: {line!r}")
         element = re.match(r"[A-Za-z]+", name)
-        atoms.append(_atom(offset + 1, _element(element.group(0) if element else name), name, (x, y, z), residue_id=residue_id, residue_name=residue_name))
+        atoms.append(_atom(offset + 1, _residue_element(name, residue_name), name, (x, y, z), residue_id=residue_id, residue_name=residue_name))
     fields = lines[2 + count].split()
     cell = None
     if len(fields) >= 3:
@@ -440,7 +446,7 @@ def load_structure_json(path: str | Path) -> Structure:
         raw = raw["structure"]
     if "atoms" not in raw:
         raise InputError(f"structure JSON has no atoms: {path}")
-    atoms = [_atom(int(item.get("index", i + 1)), item["element"], item.get("name", item["element"] + str(i + 1)), item["position_angstrom"], residue_id=int(item.get("residue_id", 1)), residue_name=item.get("residue_name", "MOL"), charge=float(item.get("charge", 0.0)), charge_source="input") for i, item in enumerate(raw["atoms"])]
+    atoms = [_atom(int(item.get("index", i + 1)), item["element"], item.get("name", item["element"] + str(i + 1)), item["position_angstrom"], residue_id=int(item.get("residue_id", 1)), residue_name=item.get("residue_name", "MOL"), charge=float(item.get("charge", 0.0)), charge_source="input" if "charge" in item else None) for i, item in enumerate(raw["atoms"])]
     cell_data = raw.get("cell")
     cell = None
     if cell_data:
@@ -450,8 +456,11 @@ def load_structure_json(path: str | Path) -> Structure:
             lengths = tuple(float(value) for value in cell_data["lengths_angles"])
             pbc = tuple(bool(value) for value in cell_data.get("pbc", (True, True, True)))
             cell = Cell.from_parameters(*lengths, pbc=pbc)  # type: ignore[arg-type,misc]
-    bonds = [Bond(int(item["i"]), int(item["j"]), float(item.get("order", 1.0)), tuple(item.get("image_shift", (0, 0, 0))), source="explicit") for item in raw.get("bonds", [])]
-    return Structure(raw.get("name") or _structure_name(Path(path)), atoms, bonds, cell, declared_net_charge=float(raw.get("declared_net_charge", 0.0)), multiplicity=int(raw.get("multiplicity", 1)), explicit_bonds=bool(bonds), metadata=raw.get("metadata", {}))
+    bonds = [Bond(int(item["i"]), int(item["j"]), float(item.get("order", 1.0)), tuple(item.get("image_shift", (0, 0, 0))), source="explicit",shift_explicit="image_shift" in item) for item in raw.get("bonds", [])]
+    name=raw.get("name") or _structure_name(Path(path))
+    if not isinstance(name,str) or Path(name).name!=name or name in {".",".."}:
+        raise InputError("structure name must be a file basename")
+    return Structure(name, atoms, bonds, cell, declared_net_charge=float(raw.get("declared_net_charge", 0.0)), multiplicity=int(raw.get("multiplicity", 1)), explicit_bonds=bool(bonds), metadata=raw.get("metadata", {}))
 
 
 # Public aliases kept small and format-oriented for library callers.

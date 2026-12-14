@@ -8,8 +8,8 @@ from typing import Any
 
 from ..domain.parameters import DihedralParameter, ParameterSet
 from ..domain.structure import Structure
-from ..io.serializers import dump_json
 from ..topology.pbc import compute_winding
+from .images import write_image_map
 
 
 def write_lammps(
@@ -56,7 +56,7 @@ def write_lammps(
         image_dir = Path(disclose_dir) if disclose_dir is not None else output_dir
         image_dir.mkdir(parents=True, exist_ok=True)
         image_map = image_dir / "image_map.json"
-        dump_json(_image_map(structure), image_map)
+        write_image_map(structure,image_map,"lammps")
         artifacts["image_map"] = image_map
     return artifacts
 
@@ -227,11 +227,13 @@ def _system_is_charged(structure: Structure) -> bool:
 
 
 def _use_kspace(structure: Structure) -> bool:
-    return _is_periodic(structure) and not _system_is_charged(structure)
+    return (structure.cell is not None and all(structure.cell.pbc) and not _system_is_charged(structure) and any(a.charge != 0 for a in structure.atoms))
 
 
 def _pair_style(structure: Structure) -> str:
-    return "lj/cut/coul/long 10.0" if _use_kspace(structure) else "lj/cut/coul/cut 10.0"
+    cutoff = structure.cell.cutoff_angstrom() if structure.cell else 10.0
+    style = "lj/cut/coul/long" if _use_kspace(structure) else "lj/cut/coul/cut"
+    return f"{style} {cutoff:.6f}"
 
 
 def _input_text(structure: Structure, data_name: str, params: ParameterSet) -> str:
@@ -251,7 +253,7 @@ def _input_text(structure: Structure, data_name: str, params: ParameterSet) -> s
         "angle_style harmonic",
         "dihedral_style fourier",
         "improper_style cvff",
-        f"read_data {data_name}",
+        f'read_data "{data_name}"',
     ]
     if _use_kspace(structure):
         lines.append("kspace_style pppm 1.0e-4")
@@ -383,33 +385,3 @@ def _system_lt_text(structure: Structure, lt_stem: str) -> str:
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
-
-
-def _image_map(structure: Structure) -> dict[str, Any]:
-    def term_payload(term: Any) -> dict[str, Any]:
-        positions = []
-        for atom_index, image in zip(term.atoms, term.atom_images):
-            position = structure.atom(atom_index).position.copy()
-            if structure.cell is not None:
-                position = position + structure.cell.image_vector(image)
-            positions.append([float(value) for value in position])
-        return {
-            "atoms": list(term.atoms),
-            "atom_images": [list(image) for image in term.atom_images],
-            "local_positions_angstrom": positions,
-        }
-
-    return {
-        "schema": "lft.image_map.v1",
-        "backend": "lammps",
-        "cell": structure.cell.to_dict() if structure.cell else None,
-        "bonds": [
-            {"atoms": [bond.i, bond.j], "image_shift": list(bond.image_shift), "order": bond.order}
-            for bond in structure.bonds
-        ],
-        "angles": [term_payload(term) for term in structure.angles],
-        "dihedrals": [term_payload(term) for term in structure.dihedrals],
-        "impropers": [term_payload(term) for term in structure.impropers],
-        "pairs": [term_payload(term) for term in structure.pairs],
-        "winding": compute_winding(structure),
-    }

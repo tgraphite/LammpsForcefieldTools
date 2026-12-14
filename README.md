@@ -7,7 +7,7 @@
 把分子/晶体结构自动转换为可运行的 **LAMMPS** 力场与拓扑输入，同时提供 **GROMACS** 兼容输出。命令行入口为 **`lft`**。
 
 ```bash
-lft -f molecule.mol2          # 生成 molecule.data + molecule.in
+lft -f molecule.mol2 --lammpsdata  # 生成 molecule.data + molecule.in
 lmp -in molecule.in           # 直接运行
 ```
 
@@ -29,9 +29,9 @@ lmp -in molecule.in           # 直接运行
 | 量化 | 内置 pySCF：单点、PCM、Hessian、ESP；geometric 几何优化，无外部量化程序依赖 |
 | 几何预优化 | 默认 UFF（全元素可用）；`mmff94` 用同名优化器，`dft` 用 pySCF |
 | 参数化 | 内置 GAFF 1.81 参数库（键/角/多项二面角/improper/LJ），离线可用；Hessian 键投影；手动参数 JSON |
-| LAMMPS 输出 | 默认 moltemplate（`.lt` + `system.lt`）；`--lammpsdata` 写 `.data` + `.in`（周期体系启用 PPPM） |
+| LAMMPS 输出 | 默认 moltemplate（`.lt` + `system.lt`）；`--lammpsdata` 写 `.data` + `.in` |
 | GROMACS 输出 | `.itp`、`.top`、`.gro`、`.mdp` |
-| 周期体系 | 镜像感知键合项；晶体必须显式提供电荷；LAMMPS 周期默认 PPPM |
+| 周期体系 | 镜像感知键合项；晶体必须显式提供电荷；全周期中性且有非零部分电荷时默认 PPPM |
 | 诊断 | 重要警告直接显示；完整披露写入 `<name>.lft/` |
 
 ---
@@ -154,8 +154,9 @@ lft -f water.mol2 --engine-smoke
 | `--lammpsdata` | 关闭 | 写 `.data` + `.in`，而不是 moltemplate 文件 |
 | `--preopt` | `auto` | 几何预优化：`auto`/`none`/`uff`/`mmff94`/`dft` |
 | `--current-geometry` | 关闭 | 平衡值取当前几何（构象专用，会打印 INFO） |
-| `--allow-missing-torsions` | 关闭 | 无参二面角省略而非报错 |
-| `--generic-improper` | `omit` | 无参 improper：`omit`/`amber`/`k10` |
+| `--parameter-policy` | `complete` | 自动估参。可选 `strict` 拒绝估参，`permissive` 允许省略未匹配扭转和 improper |
+| `--allow-missing-torsions` | 关闭 | 省略未匹配的二面角 |
+| `--generic-improper` | 随策略变化 | 无参 improper：`omit`/`amber`/`k10` |
 | `--force` | 关闭 | 覆盖同名产物 |
 | `--debug` | 关闭 | 写出 `<name>.lft/debug.txt` 诊断包 |
 | `--check-update` | — | 立即检查 PyPI/配置镜像并退出 |
@@ -203,7 +204,7 @@ lft -f crystal.pdb --charge charges.txt --ff uff
 
 ### 输出文件
 
-LAMMPS（默认）：
+LAMMPS 默认生成 `<name>.lt` 和 `system.lt`。使用 `--lammpsdata` 时生成：
 
 ```text
 <name>.data   坐标、拓扑、原子类型与系数
@@ -270,7 +271,7 @@ lmp = /opt/lammps/bin/lmp
 - 检查在后台线程执行，单源超时 1.5 秒，不阻塞管线，也不影响退出码。
 - 同时查询 PyPI、`PIP_INDEX_URL`、`LFT_UPDATE_URL` / `LFT_UPDATE_INDEX`，取最高版本。
 - 发现新版本时只在 stderr 打印一行提示，例如：
-  `[lft NOTICE] new version 1.2.0 available (current 1.1.0); upgrade with: pip install -U lammps-forcefield-tools`
+  `[lft NOTICE] new version 1.4.0 available (current 1.3.0); upgrade with: pip install -U lammps-forcefield-tools`
 - 非交互终端、`CI`、`--version` / `--help` 自动跳过。
 - 关闭：`LFT_NO_UPDATE_CHECK=1` 或 `update_check = off`；手动检查：`lft --check-update`；
   单次跳过：`lft --no-update-check -f ...`。
@@ -291,10 +292,10 @@ lmp = /opt/lammps/bin/lmp
 ## 已知限制
 
 - 内置 GAFF 键合参数覆盖 GAFF 1.81 的键/角/二面角；极少数角（如 `h4-c-h4`）仍会用几何通用值，`notes.txt` 会标注。
-- UFF 键合项仍是规则占位值；UFF 仅作为 GAFF 不支持元素的后备，定量工作建议核对或 `--manual-file` 覆盖。
+- UFF 键角和扭转为近似模型。尤其需要核对金属配位、无机网络和高应变构象的局部参数。
 - 纯经验电荷的预优化用 UFF（毫秒级）；`dft-` 电荷会做 DFT 几何优化，成本随原子数快速增长（默认上限 50 原子）。
 - 周期体系只接受显式电荷，不做 ESP/密度电荷拟合；周期结构暂不参与 1:1 测试。
-- 周期 LAMMPS 输出默认 PPPM（`kspace_style pppm 1.0e-4`）；非周期使用 10 Å 直接截断。
+- LAMMPS 采用 `real` 单位。全周期、中性且至少一个非零部分电荷时使用 `lj/cut/coul/long 10.0` 和 PPPM；其他情况采用直接截断，短周期盒按周期面间距缩短截断。
 - 不提供构象搜索、体系组装、MD 采样或力场重优化。
 
 ---

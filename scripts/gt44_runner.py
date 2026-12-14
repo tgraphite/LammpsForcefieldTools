@@ -13,11 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import yaml
@@ -36,7 +36,7 @@ from lft.io.loaders import load_structure
 from lft.parameterize.classic import parameterize
 from lft.topology import enumerate_terms, infer_bonds
 
-GMX = "/usr/local/gromacs/bin/gmx"
+GMX = os.environ.get("LFT_GMX") or shutil.which("gmx") or "/usr/local/gromacs/bin/gmx"
 LMP = ROOT / "thirdparty" / "lammps" / "bin" / "lmp"
 LMP_LIB = ROOT / "thirdparty" / "lammps" / "lib"
 
@@ -62,6 +62,7 @@ def replicate_molecule(mol: Structure, target: int) -> Structure:
     grid = max(1, int(round((target / natoms) ** (1 / 3.0))))
     while grid**3 * natoms < target * 0.8:
         grid += 1
+    centroid = mol.coordinates.mean(axis=0)
     diameter = float(np.max(np.linalg.norm(mol.coordinates - mol.coordinates.mean(axis=0), axis=1)))
     spacing = max(4.0, 2.0 * diameter + 2.0)
     box = grid * spacing
@@ -74,7 +75,7 @@ def replicate_molecule(mol: Structure, target: int) -> Structure:
     for ix in range(grid):
         for iy in range(grid):
             for iz in range(grid):
-                origin = np.array([ix, iy, iz], dtype=float) * spacing
+                origin = (np.array([ix, iy, iz], dtype=float) + 0.5) * spacing - centroid
                 mol_ids: dict[int, int] = {}
                 for a in mol.atoms:
                     idx += 1
@@ -152,7 +153,7 @@ def run_gmx(path: Path, stem: str) -> dict[str, float]:
          "-p", str(path / f"{stem}.top"), "-o", str(path / "sys.tpr"), "-maxwarn", "5"],
         cwd=path, capture_output=True, text=True, check=True,
     )
-    subprocess.run([GMX, "mdrun", "-s", str(path / "sys.tpr"), "-deffnm", str(path / "sys"), "-nt", "1"],
+    subprocess.run([GMX, "mdrun", "-s", str(path / "sys.tpr"), "-deffnm", str(path / "sys"), "-ntmpi", "1", "-ntomp", "1", "-nb", "cpu"],
                    cwd=path, capture_output=True, text=True, check=True)
     selection = "\n".join(["Bond", "Angle", "Proper-Dih.", "Per.-Imp.-Dih.", "LJ-(SR)", "Coulomb-(SR)", "Potential", ""])
     result = subprocess.run([GMX, "energy", "-f", str(path / "sys.edr")], cwd=path, input=selection, capture_output=True, text=True)
@@ -169,7 +170,7 @@ def run_lammps(path: Path, stem: str) -> dict[str, float]:
     env["LD_LIBRARY_PATH"] = str(LMP_LIB)
     result = subprocess.run([str(LMP), "-in", f"{stem}.in"], cwd=path, env=env, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"lmp failed: {result.stderr[-800:]}")
+        raise RuntimeError(f"lmp failed: {result.stdout[-800:]} {result.stderr[-800:]}")
     lines = result.stdout.splitlines()
     for i, line in enumerate(lines):
         if line.strip().startswith("Step"):
@@ -254,8 +255,18 @@ def run_case(case: dict, outdir: Path) -> dict:
         g_dir.mkdir(parents=True, exist_ok=True)
         l_dir.mkdir(parents=True, exist_ok=True)
         write_gromacs(structure, params, g_dir)
+        # Match the coordinates that mixed-precision GROMACS reads from GRO.
+        for atom in structure.atoms:
+            atom.position = (atom.position / 10).astype(np.float32).astype(float) * 10
         write_lammps(structure, params, l_dir)
         stem = structure.name
+        # Acceptance uses the same finite-range Hamiltonian in both engines.
+        inp=l_dir/f"{stem}.in"
+        text=inp.read_text().replace("lj/cut/coul/long", "lj/cut/coul/cut").replace("kspace_style pppm 1.0e-4", "")
+        if not re.search(r"pair_style lj/cut/coul/cut 10(?:\.0+)?(?:\s|$)", text) or "kspace_style" in text:
+            raise ValueError("LAMMPS input does not implement the cutoff profile")
+        inp.write_text(text)
+        result["profile"]="cutoff-real-single-point"
         g = run_gmx(g_dir, stem)
         l = run_lammps(l_dir, stem)
         result.update({"atoms": structure.natoms, "box_angstrom": [float(x) for x in structure.cell.matrix.diagonal()], "gromacs": g, "lammps": l, "checks": compare(g, l)})
@@ -282,7 +293,10 @@ def main() -> int:
         wanted = {item.strip() for item in args.only.split(",")}
         cases = [c for c in cases if c["id"] in wanted]
 
+    if not cases:
+        parser.error("no runnable cases selected")
     outdir = Path(args.scratch).resolve()
+    outdir.mkdir(parents=True,exist_ok=True)
     results = [run_case(case, outdir) for case in cases]
     report = outdir / "gt44_report.json"
     report.write_text(json.dumps({"catalog": str(ROOT / "tests" / "ground_truth" / "gt44_catalog.yaml"), "results": results}, indent=2))

@@ -14,7 +14,6 @@ from .density_charges import (
     adch_charges,
     cm5_charges,
     hirshfeld_charges,
-    mulliken_charges,
     normalize_populations,
 )
 from .empirical import assign_am1bcc, assign_mmff94
@@ -197,5 +196,5 @@ def _set(structure: Structure, values: np.ndarray, source: str) -> None:
 
 def _validate_sum(structure: Structure, net_charge: float, method: str) -> None:
     error = abs(structure.net_charge - net_charge)
-    if error > CHARGE_SUM_TOLERANCE:
+    if not np.isfinite(error) or error > CHARGE_SUM_TOLERANCE:
         raise ChargeError(f"{method} charges sum to {structure.net_charge:.12g} e, requested {net_charge:.12g} e; error {error:.3g} e exceeds {CHARGE_SUM_TOLERANCE:.1e} e")

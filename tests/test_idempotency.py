@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import numpy as np
-import pytest
 
 from lft.charges.semiempirical.am1 import AM1
 from lft.forcefields.gaff_typer import assign_gaff_types
@@ -14,7 +10,7 @@ from lft.io.loaders import load_structure
 
 
 def _water() -> "object":
-    return load_structure("references/sobtop/gt/probes/water.mol2")
+    return load_structure("tests/fixtures/gaff/historical29/water.mol2")
 
 
 def test_gaff_typer_is_idempotent() -> None:

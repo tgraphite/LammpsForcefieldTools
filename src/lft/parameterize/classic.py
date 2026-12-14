@@ -26,10 +26,11 @@ from ..domain.parameters import (
 from ..domain.structure import Structure
 from ..errors import ParameterError
 from ..forcefields.reference import ReferenceParameters
+from ..forcefields.uff_rules import Environment
 from .hessian import hessian_bond_scale
 
 _GENERIC_PREFIXES = ("classic:", "generic:", "uff:")
-_TORSION_POLICIES = {"error", "allow"}
+_TORSION_POLICIES = {"error", "allow", "estimate"}
 _IMPROPER_POLICIES = {"omit", "amber", "k10"}
 
 
@@ -45,9 +46,17 @@ def parameterize(
     hessian: np.ndarray | None = None,
     hessian_method: str = "seminario",
     current_geometry: bool = False,
-    missing_torsion: str = "error",
-    missing_improper: str = "omit",
+    parameter_policy: str = "complete",
+    missing_torsion: str | None = None,
+    missing_improper: str | None = None,
 ) -> ParameterSet:
+    if parameter_policy not in {"complete", "strict", "permissive"}:
+        raise ParameterError(f"unsupported parameter policy {parameter_policy!r}")
+    if parameter_policy == "strict" and (missing_torsion == "allow" or missing_improper is not None):
+        raise ParameterError("strict policy cannot be combined with omission or improper fallback options")
+    missing_torsion = missing_torsion or ("allow" if parameter_policy == "permissive" else "estimate")
+    missing_improper = missing_improper or ("omit" if parameter_policy == "permissive" else "amber")
+    params.metadata["parameter_policy"] = parameter_policy
     if mode not in {"classic", "hessian"}:
         raise ParameterError(f"unsupported parameter mode {mode!r}")
     if missing_torsion not in _TORSION_POLICIES:
@@ -80,12 +89,15 @@ def parameterize(
             force_constant = hessian_bond_scale(structure, bond.i, bond.j, bond.image_shift, hessian, hessian_method)  # type: ignore[arg-type]
             source = f"hessian:{hessian_method}"
         else:
-            force_constant = _generic_bond_k(bond.order)
-            source = "uff:bond_placeholder" if _uses_uff(structure, params, (bond.i, bond.j)) else "classic:geometry_guess"
+            force_constant = 0.0
+            source = "generic:bond"
         params.bond_parameters.append(BondParameter(distance, force_constant, "harmonic", source))
 
+    singular_angles = set()
     for angle in structure.angles:
         value = _angle_degrees(structure, angle.atom_images, angle.atoms)
+        if min(value, 180 - value) < 1.0:
+            singular_angles.update((angle.atoms, angle.atoms[::-1]))
         manual_entry = _find_manual(
             manual.get("angles", {}),
             tuple(structure.atom(index).atom_type or "" for index in angle.atoms),
@@ -93,18 +105,15 @@ def parameterize(
         )
         if manual_entry is not None:
             params.angle_parameters.append(
-                AngleParameter(float(manual_entry["theta0"]), float(manual_entry["k"]), str(manual_entry.get("function", "harmonic")), "manual")
+                AngleParameter(
+                    float(manual_entry["theta0"]),
+                    float(manual_entry["k"]),
+                    str(manual_entry.get("function", "harmonic")),
+                    "manual",
+                )
             )
         else:
-            if mode == "hessian":
-                source = "generic:angle"
-            elif _uses_uff(structure, params, angle.atoms):
-                source = "uff:angle_placeholder"
-            else:
-                source = "classic:geometry_guess"
-            params.angle_parameters.append(
-                AngleParameter(value, 50.0 if mode == "classic" else 65.0, "harmonic", source)
-            )
+            params.angle_parameters.append(AngleParameter(value, 0.0, "harmonic", "generic:angle"))
 
     for dihedral in structure.dihedrals:
         manual_entry = _find_manual(
@@ -115,17 +124,18 @@ def parameterize(
         if manual_entry is not None:
             terms = _manual_terms(manual_entry)
             params.dihedral_parameters.append(
-                DihedralParameter(terms[0][2], terms[0][0], terms[0][1], str(manual_entry.get("function", "fourier")), "manual", 1.0, terms=terms)
+                DihedralParameter(
+                    terms[0][2],
+                    terms[0][0],
+                    terms[0][1],
+                    str(manual_entry.get("function", "fourier")),
+                    "manual",
+                    1.0,
+                    terms=terms,
+                )
             )
             continue
-        if _uses_uff(structure, params, dihedral.atoms):
-            params.dihedral_parameters.append(
-                DihedralParameter(0.0, 0.5, 2, "fourier", "uff:periodic_placeholder", 1.0, terms=((0.5, 2, 0.0),))
-            )
-        else:
-            params.dihedral_parameters.append(
-                DihedralParameter(0.0, 0.15, 3, "fourier", "classic:generic_periodic", 1.0, terms=((0.15, 3, 0.0),))
-            )
+        params.dihedral_parameters.append(DihedralParameter(0.0, 0.0, 1, "fourier", "generic:torsion"))
 
     for improper in structure.impropers:
         manual_entry = _find_manual(
@@ -135,7 +145,13 @@ def parameterize(
         )
         if manual_entry is not None:
             params.improper_parameters.append(
-                ImproperParameter(float(manual_entry.get("phase", 0.0)), float(manual_entry["k"]), int(manual_entry.get("periodicity", 2)), "cvff", "manual")
+                ImproperParameter(
+                    float(manual_entry.get("phase", 0.0)),
+                    float(manual_entry["k"]),
+                    int(manual_entry.get("periodicity", 2)),
+                    "cvff",
+                    "manual",
+                )
             )
         else:
             params.improper_parameters.append(ImproperParameter(0.0, 10.0, 2, "cvff", "classic:planarity_guess"))
@@ -147,10 +163,19 @@ def parameterize(
         if reference is not None:
             reference.apply(structure, params, bonded=mode == "classic")
 
+    if parameter_policy == "strict":
+        missing = {k: v["generic"] for k, v in _audit(params).items() if v["generic"]}
+        if missing or any(t.source.startswith("uff") for t in params.atom_types.values()):
+            raise ParameterError(
+                f"strict parameter policy rejects estimates (unmatched bonded counts: {missing}, check UFF types)",
+                hint="supply manual parameters or use --parameter-policy complete",
+            )
+    if params.force_field != "manual":
+        _estimate_unmatched(structure, params)
     if current_geometry:
         _apply_current_geometry(structure, params)
 
-    omitted_torsions = _resolve_missing_torsions(structure, params, missing_torsion)
+    omitted_torsions = _resolve_missing_torsions(structure, params, missing_torsion, singular_angles)
     omitted_impropers = _resolve_missing_impropers(structure, params, missing_improper)
     params.metadata["current_geometry"] = bool(current_geometry)
     params.metadata["missing_torsion_policy"] = missing_torsion
@@ -180,8 +205,21 @@ def parameterize(
     return params
 
 
-def _generic_bond_k(order: float) -> float:
-    return 300.0 if order < 1.5 else (500.0 if order < 2.5 else 800.0)
+def _estimate_unmatched(structure: Structure, params: ParameterSet) -> None:
+    env = Environment(structure)
+    for b, value in zip(structure.bonds, params.bond_parameters, strict=True):
+        if _is_generic(value.source):
+            value.r0, value.k = env.bond(b.i, b.j)
+            value.source = "uff:bond"
+    for term, value in zip(structure.angles, params.angle_parameters, strict=True):
+        if _is_generic(value.source):
+            value.theta0, value.k = env.angle(term.atoms, value.theta0)
+            value.source = "uff:harmonic_angle"
+    for term, value in zip(structure.dihedrals, params.dihedral_parameters, strict=True):
+        if _is_generic(value.source):
+            value.k, value.periodicity, value.phase = env.torsion(term.atoms)
+            value.terms = ((value.k, value.periodicity, value.phase),)
+            value.source = "uff:torsion_estimate"
 
 
 def _manual_terms(entry: dict[str, Any]) -> tuple[tuple[float, int, float], ...]:
@@ -205,7 +243,9 @@ def _apply_current_geometry(structure: Structure, params: ParameterSet) -> None:
         parameter.theta0 = _angle_degrees(structure, angle.atom_images, angle.atoms)
 
 
-def _resolve_missing_torsions(structure: Structure, params: ParameterSet, policy: str) -> list[int]:
+def _resolve_missing_torsions(
+    structure: Structure, params: ParameterSet, policy: str, singular_angles: set[tuple[int, ...]]
+) -> list[int]:
     if params.force_field == "manual":
         # Manual mode has its own strict check below (generic terms raise).
         return []
@@ -213,22 +253,23 @@ def _resolve_missing_torsions(structure: Structure, params: ParameterSet, policy
     keep_parameters = []
     omitted: list[int] = []
     missing: list[str] = []
-    reasons = {"uff": 0, "linear": 0, "allowed": 0}
+    reasons = {"linear": 0, "allowed": 0}
     for index, (term, parameter) in enumerate(zip(structure.dihedrals, params.dihedral_parameters), start=1):
-        if not _is_generic(parameter.source):
+        linear = term.atoms[:3] in singular_angles or term.atoms[1:] in singular_angles
+        if parameter.source == "manual" or (not linear and not _is_generic(parameter.source)):
             keep_terms.append(term)
             keep_parameters.append(parameter)
             continue
-        uff_term = _term_uses_uff(structure, params, term.atoms)
-        linear = _is_linear_dihedral(structure, term)
-        if policy == "allow" or linear or uff_term:
+        if policy == "allow" or linear:
             omitted.append(index)
-            if uff_term:
-                reasons["uff"] += 1
-            elif linear:
+            if linear:
                 reasons["linear"] += 1
             else:
                 reasons["allowed"] += 1
+            continue
+        if policy == "estimate":
+            keep_terms.append(term)
+            keep_parameters.append(parameter)
             continue
         missing.append("-".join(structure.atom(atom).atom_type or "?" for atom in term.atoms))
     if missing:
@@ -236,7 +277,7 @@ def _resolve_missing_torsions(structure: Structure, params: ParameterSet, policy
         suffix = "" if len(missing) <= 8 else f" (+{len(missing) - 8} more)"
         raise ParameterError(
             f"{len(missing)} dihedral(s) have no GAFF parameter: {preview}{suffix}",
-            hint="pass --allow-missing-torsions to omit them, or supply a manual parameter file",
+            hint="use --parameter-policy complete or supply a manual parameter file",
         )
     structure.dihedrals = keep_terms
     params.dihedral_parameters = keep_parameters
@@ -269,21 +310,6 @@ def _resolve_missing_impropers(structure: Structure, params: ParameterSet, polic
     return omitted
 
 
-def _term_uses_uff(structure: Structure, params: ParameterSet, atoms: tuple[int, ...]) -> bool:
-    for atom in atoms:
-        atom_type = structure.atom(atom).atom_type or ""
-        entry = params.atom_types.get(atom_type)
-        if entry is not None and entry.source.startswith("uff"):
-            return True
-    return False
-
-
-def _is_linear_dihedral(structure: Structure, term: Any) -> bool:
-    first = _angle_degrees(structure, (term.atom_images[0], term.atom_images[1], term.atom_images[2]), term.atoms[:3])
-    second = _angle_degrees(structure, (term.atom_images[1], term.atom_images[2], term.atom_images[3]), term.atoms[1:])
-    return abs(first - 180.0) < 10.0 or abs(second - 180.0) < 10.0
-
-
 def _assign_parameter_ids(structure: Structure) -> None:
     for index, term in enumerate(structure.angles, start=1):
         term.parameter_id = index
@@ -309,61 +335,48 @@ def _audit(params: ParameterSet) -> dict[str, dict[str, int]]:
     return audit
 
 
-def _parameter_warnings(params: ParameterSet, omitted_torsions: list[int], omitted_impropers: list[int]) -> list[dict[str, Any]]:
+def _parameter_warnings(
+    params: ParameterSet, omitted_torsions: list[int], omitted_impropers: list[int]
+) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
     if omitted_torsions:
         reasons = params.metadata.get("omitted_dihedral_reasons", {})
-        uff_count = int(reasons.get("uff", 0))
-        other_count = len(omitted_torsions) - uff_count
-        if uff_count and not other_count:
-            code = "PARAMETER_UFF_TORSION_OMITTED"
-            message = f"{uff_count} UFF dihedral(s) were omitted (no UFF torsion table is bundled)"
-        else:
-            code = "PARAMETER_TORSION_OMITTED"
-            message = f"{len(omitted_torsions)} dihedral(s) without a bonded parameter were omitted"
-        warnings.append({
-            "code": code,
-            "message": message,
-            "term_kind": "dihedrals",
-            "term_indices": omitted_torsions,
-        })
+        code = "PARAMETER_TORSION_OMITTED"
+        message = f"{len(omitted_torsions)} torsions omitted ({reasons.get('linear', 0)} near-linear)"
+        warnings.append(
+            {
+                "code": code,
+                "message": message,
+                "term_kind": "dihedrals",
+                "term_indices": omitted_torsions,
+            }
+        )
     if omitted_impropers:
-        warnings.append({
-            "code": "PARAMETER_IMPROPER_OMITTED",
-            "message": f"{len(omitted_impropers)} improper(s) without a GAFF parameter were omitted",
-            "term_kind": "impropers",
-            "term_indices": omitted_impropers,
-        })
+        warnings.append(
+            {
+                "code": "PARAMETER_IMPROPER_OMITTED",
+                "message": f"{len(omitted_impropers)} improper(s) without a GAFF parameter were omitted",
+                "term_kind": "impropers",
+                "term_indices": omitted_impropers,
+            }
+        )
     for kind, values in (
         ("bonds", params.bond_parameters),
         ("angles", params.angle_parameters),
         ("dihedrals", params.dihedral_parameters),
         ("impropers", params.improper_parameters),
     ):
-        indices = [index for index, value in enumerate(values, start=1) if value.source.startswith("classic:")]
+        indices = [i for i, value in enumerate(values, 1) if _is_generic(value.source)]
         if indices:
-            warnings.append({
-                "code": "PARAMETER_GENERIC_GUESS",
-                "message": f"{len(indices)} {kind} use deterministic generic parameters",
-                "term_kind": kind,
-                "term_indices": indices,
-            })
-        uff_indices = [index for index, value in enumerate(values, start=1) if value.source.startswith("uff:")]
-        if uff_indices:
-            warnings.append({
-                "code": "PARAMETER_UFF_PLACEHOLDER",
-                "message": f"{len(uff_indices)} {kind} use UFF placeholder parameters",
-                "term_kind": kind,
-                "term_indices": uff_indices,
-            })
+            warnings.append(
+                {
+                    "code": "PARAMETER_GENERIC_GUESS",
+                    "message": f"{len(indices)} {kind} estimated ({', '.join(sorted({v.source for v in values if _is_generic(v.source)}))})",
+                    "term_kind": kind,
+                    "term_indices": indices,
+                }
+            )
     return warnings
-
-
-def _uses_uff(structure: Structure, params: ParameterSet, atoms: tuple[int, ...]) -> bool:
-    return any(
-        params.atom_types[structure.atom(index).atom_type or ""].source.startswith("uff")
-        for index in atoms
-    )
 
 
 def _find_manual(mapping: object, actual: tuple[str, ...], *, reverse: bool) -> dict[str, Any] | None:

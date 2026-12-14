@@ -33,7 +33,7 @@ lammps:
   neighbor_skin_angstrom: 2.0
   timestep_fs: 1.0
 coordinate_consistency:
-  grid_angstrom: 0.01         # runner rounds coords to this grid so .gro is lossless
+  grid_angstrom: 0.1         # runner rounds coords to this grid so .gro is lossless
 moltemplate:
   executable: moltemplate.sh
 packmol:

@@ -79,6 +79,7 @@ usage: lft [-h] [-f STRUCTURE] [-o {lammps,gromacs}]
            [--ff {gaff,gaff+uff,uff,manual}] [--charge METHOD|FILE]
            [--net-charge NET_CHARGE] [--mult MULTIPLICITY] [--outdir OUTDIR]
            [--lammpsdata] [--preopt {auto,none,uff,mmff94,dft}]
+           [--parameter-policy {complete,strict,permissive}]
            [--current-geometry] [--allow-missing-torsions]
            [--generic-improper {omit,amber,k10}] [--force] [--debug]
            [--check-update] [--no-update-check] [-V]
@@ -100,8 +101,9 @@ Generate ready-to-run LAMMPS or GROMACS force field and topology files.
 | `--lammpsdata` | 关闭 | 改写 `<name>.data` + `<name>.in`，而不是 moltemplate 文件 |
 | `--preopt` | `auto` | 几何预优化：`auto`、`none`、`uff`、`mmff94`、`dft` |
 | `--current-geometry` | 关闭 | 键长/键角平衡值取当前几何（构象专用；会打印 INFO） |
-| `--allow-missing-torsions` | 关闭 | 无 GAFF 参数的二面角省略而不是报错 |
-| `--generic-improper` | `omit` | 无参 improper 策略：`omit`、`amber`（1.1 kcal/mol）、`k10` |
+| `--parameter-policy` | `complete` | 自动估参。可选 `strict` 拒绝估参，`permissive` 允许省略未匹配扭转和 improper |
+| `--allow-missing-torsions` | 关闭 | 省略未匹配的二面角 |
+| `--generic-improper` | 随策略变化 | 无参 improper 策略：`omit`、`amber`（1.1 kcal/mol）、`k10` |
 | `--force` | 关闭 | 覆盖已存在的同名产物 |
 | `--debug` | 关闭 | 在 `<name>.lft/` 写纯文本诊断包 |
 | `--check-update` | — | 立即检查 PyPI/配置镜像并退出 |
@@ -239,7 +241,13 @@ GAFF 覆盖元素：H、B、C、N、O、F、Si、P、S、Cl、Br、I。其他元
 - `classic`（默认）：键长/键角取自输入几何，力常数由内置 GAFF 参数库覆盖（键、角、二面角、improper、LJ）。库随 wheel 一起安装，不再依赖 `references/`。未匹配项标记为 `classic:` 来源并写入警告。
 - `hessian`：由外部 Hessian 或内置 pySCF Hessian 的全 3×3 块投影得到键常数，并用经验因子标定到 GAFF 量级；键角/二面角仍是通用值，来源会如实标为 `generic:`，不会伪装成 Hessian。必须提供 `--hessian-file` 或允许 QC。
 
-> 缺失项策略：proper 二面角无 GAFF 参数时默认**报错**（`--allow-missing-torsions` 可省略，线性中心会自动省略）；improper 无参数时默认**不构建**（`--generic-improper amber` 可改用 AMBER 的 1.1 kcal/mol 通用值）。
+### 缺项与参数来源
+
+默认 `complete` 保留手工键合参数，随后查 GAFF 库，再按 Open Babel wheel 所带 UFF.prm 的半径、有效电荷、键级和局部配位估计平衡值及力常数。键角使用谐近似。扭转按中心键分摊势垒，缺少势垒数据时使用弱旋转约束。仅对拓扑已判定需要平面约束的中心补充通用 improper（1.1 kcal/mol）。距 0° 或 180° 不足 1° 的角会使扭转平面退化，自动生成的相应扭转会被省略并计数。1–4 列表独立保留。
+
+`strict` 拒绝需要估算的键合项或 UFF 回退，不能与旧版省略或 improper 覆盖开关同用。`permissive` 仍补全键和角，允许省略未匹配的扭转与 improper。显式 `--generic-improper` 可覆盖非严格策略。`--ff manual` 始终要求显式参数。
+
+查看 `<name>.lft/notes.txt` 中的估计数量与来源。用 `--debug` 检查每项参数。高配位几何、金属及离子体系应先核实键图和配位方式。不要对尚未弛豫的长连接键使用 `--current-geometry`。
 
 ### 7.3 二面角表示
 
@@ -280,8 +288,11 @@ E = Σ_i K_i [1 + cos(n_i φ − δ_i)]
 - 含晶胞的结构只接受显式电荷：`--charge input` 加结构自带电荷，或 `--charge charges.txt`。
 - 周期结构若指定 `resp`、`am1-bcc` 等拟合方法会直接报错，避免把气相 ESP 拟合套到晶胞。
 - 周期结构**不做几何预优化**（`--preopt` 会被跳过并告警），因为单分子力场优化不适合晶胞。
-- 周期 LAMMPS 输出默认 `lj/cut/coul/long 10.0` + `kspace_style pppm 1.0e-4`；若净电荷非零则自动退回 10 Å 直接截断并写 `PERIODIC_CHARGED_CUTOFF` 警告。
+- LAMMPS 采用 `real` 单位。全周期、中性且至少一个非零部分电荷时使用 `lj/cut/coul/long 10.0` 和 PPPM；其他情况采用直接截断，短周期盒按周期面间距缩短截断。
 - 跨胞面的键、角、二面角带整数镜像位移；当周期图存在无法用单一全局镜像表示的 winding 时，会写出 `<name>.lft/image_map.json` 并给出 `LAMMPS_PERIODIC_LIFT_SIDECAR` 警告。
+- JSON 的 `image_shift` 为三个整数，定义从 i 到 j 的位移 rⱼ − rᵢ + H·shift，H 的列为晶格向量。省略时按最近镜像推断。非周期方向必须为零。显式自镜像键要求非零位移。
+- 当同一原子的多个镜像导致三键以内路径冲突或单键横跨半盒时，自动复制晶胞。电荷文件、净电荷、手工分型按输入原胞提供。复制后 z 方向序号变化最快，每份保持原子顺序。映射见 `image_map.json` 的 `supercell`。原胞 Hessian 不能直接复用。
+- 无显式键时按半径和价态搜索。特殊配位和稀有元素建议提供显式键。检查贯通晶体时应比较局部键向量，不能依赖单一展开坐标。
 - GROMACS 侧跨镜像键由 PBC 处理；非周期输入会补一个有限兼容盒并记录警告。
 
 ---
@@ -297,7 +308,7 @@ E = Σ_i K_i [1 + cos(n_i φ − δ_i)]
 | `<name>.lt` | 单个 molecule 模板：原子、键、角、二面角、improper 与系数；`In Init` 放 style，`In Settings` 放 `kspace_style`（周期）与全部 coeff |
 | `system.lt` | 实例化模板并写 `Data Boundary` |
 
-`--lammpsdata` 时写传统 LAMMPS 输入（周期体系自动启用 PPPM）：
+`--lammpsdata` 时写传统 LAMMPS 输入：
 
 | 文件 | 内容 |
 |---|---|
@@ -392,7 +403,7 @@ E = Σ_i K_i [1 + cos(n_i φ − δ_i)]
 - 检查在后台线程执行，单源超时 1.5 秒，不阻塞管线，也不影响退出码。
 - 同时查询 PyPI、`PIP_INDEX_URL`、`LFT_UPDATE_URL` / `LFT_UPDATE_INDEX`，取最高版本。
 - 发现新版本时只在 stderr 打印一行提示，例如：
-  `[lft NOTICE] new version 1.2.0 available (current 1.1.0); upgrade with: pip install -U lammps-forcefield-tools`
+  `[lft NOTICE] new version 1.4.0 available (current 1.3.0); upgrade with: pip install -U lammps-forcefield-tools`
 - 非交互终端、`CI`、`--version` / `--help` 自动跳过。
 - 关闭：`LFT_NO_UPDATE_CHECK=1` 或 `update_check = off`；手动检查：`lft --check-update`；
   单次跳过：`lft --no-update-check -f ...`。
@@ -444,11 +455,13 @@ lft -f water.mol2
 ## 13. 已知边界
 
 - 经典键合参数库不完整；未匹配项使用确定性通用值并写入警告。
-- UFF/共轭二面角使用占位参数，定量使用前应核对或被 `--manual-file` 覆盖。
+- UFF 键角和扭转为近似模型。尤其需要核对金属配位、无机网络和高应变构象的局部参数。
 - AM1-BCC 默认不做几何优化，结果依赖输入构象。
 - 不提供构象搜索、体系组装、MD 采样或力场重优化。
-- LAMMPS 输出固定为 `real` 单位、10 Å 直接截断；未启用 PPPM/PME。
+- LAMMPS 采用 `real` 单位。全周期、中性且至少一个非零部分电荷时使用 `lj/cut/coul/long 10.0` 和 PPPM；其他情况采用直接截断，短周期盒按周期面间距缩短截断。
 - 周期体系不做 ESP/密度电荷拟合，必须显式给电荷。
 - GROMACS 输出为非周期输入补兼容盒；部分 PBC 掩码会写成全周期盒并披露。
 
 更多能力与验证记录见 [模块现状](PROJECT_STATUS.md) 与 [更新日志](CHANGELOG.md)。
+
+对于周期方向，非键截断取 10 Å 和最短周期面间距的 0.49 倍中较小值。短晶胞会发出 `PERIODIC_CUTOFF_REDUCED` 警告。需要更长截断时应扩大晶胞。

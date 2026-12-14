@@ -23,9 +23,15 @@ class Bond:
     order: float = 1.0
     image_shift: ImageShift = (0, 0, 0)
     source: str = "inferred"
+    shift_explicit: bool = False
 
     def __post_init__(self) -> None:
+        if len(self.image_shift)!=3 or any(int(x)!=x for x in self.image_shift):
+            raise ValueError("image_shift must contain three integers")
+        self.shift_explicit=self.shift_explicit or any(self.image_shift)
         self.image_shift = tuple(int(x) for x in self.image_shift)  # type: ignore[assignment]
+        if self.i == self.j and self.image_shift<_neg(self.image_shift):
+            self.image_shift=_neg(self.image_shift)
         if self.i > self.j:
             self.i, self.j = self.j, self.i
             self.image_shift = _neg(self.image_shift)
